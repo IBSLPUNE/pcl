@@ -167,7 +167,7 @@ def run_sync(settings):
         "created": 0,
         "skipped": 0,
         "unmapped": 0,
-        "blocked": False,
+        "failed": 0,
         "labeled": 0,
         "label_failed": False,
     }
@@ -204,8 +204,7 @@ def run_sync(settings):
                         f"label_recent will retry: {err[-300:]}"
                     )
 
-            if stats["blocked"]:
-                break  # never move the cursor past a record that failed
+
 
             if persist_cursor and new_cursor and RECORD_RE.match(new_cursor):
                 frappe.db.set_single_value(SETTINGS, "last_max_record", new_cursor)
@@ -227,10 +226,13 @@ def run_sync(settings):
     log.checkins_created = stats["created"]
     log.skipped = stats["skipped"]
     log.unmapped_codes = ", ".join(sorted(unmapped))
+    if stats["failed"]:
+        row_errors.insert(0, f"{stats['failed']} record(s) failed. Each is stored as Failed in "
+                             f"Etimeoffice Punch, and the sync continued past them.")
     log.row_errors = "\n".join(row_errors[:MAX_ROW_ERRORS])
 
     if log.status == "Success":
-        if stats["blocked"] or stats["label_failed"]:
+        if stats["failed"] or stats["label_failed"]:
             log.status = "Partial"
         elif dry_run:
             log.status = "Dry Run"
@@ -268,22 +270,33 @@ def _punch_date_window(punches):
 
 
 def _process_batch(punches, stats, unmapped, row_errors, emp_cache, dry_run):
+    """Import one batch. A bad record is counted, logged, and stored as Failed. The batch continues,
+    so one bad record never stops the other punches or the cursor."""
     for p in punches:
         stats["fetched"] += 1
         table = str(p.get("Table") or "").strip()
         rec_id = str(p.get("ID") or "").strip()
         code = str(p.get("Empcode") or "").strip()
         ptime = _parse_punch_time(p.get("PunchDate"))
+        key = f"{table}:{rec_id}" if table and rec_id else None
 
-        if not (table and rec_id and code and ptime):
-            # Stop instead of skipping, so a bad record is never lost silently.
-            stats["blocked"] = True
-            row_errors.append(f"Unreadable record, sync stopped before it: {p}")
-            break
+        if not key:
+            _record_failure(stats, row_errors, dry_run, None, table, rec_id, code, None,
+                            f"no source key, logged only: {p}")
+            continue
 
-        key = f"{table}:{rec_id}"
         if frappe.db.exists(PUNCH, key):
             stats["skipped"] += 1
+            continue
+
+        if not ptime:
+            _record_failure(stats, row_errors, dry_run, key, table, rec_id, code, None,
+                            f"unreadable PunchDate: {p.get('PunchDate')}")
+            continue
+
+        if not code:
+            _record_failure(stats, row_errors, dry_run, key, table, rec_id, code, ptime,
+                            "missing Empcode")
             continue
 
         employee = _find_employee(code, emp_cache)
@@ -322,9 +335,9 @@ def _process_batch(punches, stats, unmapped, row_errors, emp_cache, dry_run):
             }).insert(ignore_permissions=True)
         except Exception:
             frappe.db.rollback(save_point="etoff_row")
-            stats["blocked"] = True
-            row_errors.append(f"Row {key} failed, sync stopped before it: {frappe.get_traceback()[-400:]}")
-            break
+            _record_failure(stats, row_errors, dry_run, key, table, rec_id, code, ptime,
+                            frappe.get_traceback()[-500:])
+            continue
 
         if employee:
             stats["created"] += 1
@@ -333,6 +346,31 @@ def _process_batch(punches, stats, unmapped, row_errors, emp_cache, dry_run):
             unmapped.add(code)
 
     frappe.db.commit()
+
+
+def _record_failure(stats, row_errors, dry_run, key, table, rec_id, code, ptime, error):
+    """Count and log a bad record, and store it as Failed so it can be found and fixed. Never stops the sync."""
+    stats["failed"] += 1
+    row_errors.append(f"{key or 'no key'}: {error}")
+    if dry_run or not key or not ptime:
+        return
+    frappe.db.savepoint("etoff_fail")
+    try:
+        frappe.get_doc({
+            "doctype": PUNCH,
+            "punch_key": key,
+            "source_table": table,
+            "source_id": rec_id,
+            "empcode": code or "(blank)",
+            "punch_time": ptime,
+            "status": "Failed",
+            "error_message": error[:1000],
+            "synced_on": now_datetime(),
+        }).insert(ignore_permissions=True)
+    except Exception:
+        frappe.db.rollback(save_point="etoff_fail")
+        row_errors.append(f"{key}: could not be stored as Failed, see Error Log")
+        frappe.log_error(title="Etimeoffice failed-record store", message=frappe.get_traceback())
 
 
 def _find_employee(code, cache):
